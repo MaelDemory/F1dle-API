@@ -3,8 +3,10 @@
 namespace App\Console\Commands;
 
 use App\Models\HistoricalDriver;
+use App\Models\SeasonChampion;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Sleep;
 
 class SyncHistoricalDrivers extends Command
 {
@@ -20,12 +22,7 @@ class SyncHistoricalDrivers extends Command
 
     public function handle(): int
     {
-        if ($this->option('fresh')) {
-            HistoricalDriver::truncate();
-            $this->info('Table truncated.');
-        }
-
-        $currentYear = (int) date('Y');
+        $currentYear = now('Europe/Paris')->year;
         $this->info('Syncing historical F1 drivers from Jolpica API...');
         $this->info('Rate limit: ~500 req/h. Delay adapts automatically on 429.');
         $this->newLine();
@@ -42,11 +39,23 @@ class SyncHistoricalDrivers extends Command
 
         // 2. Fetch all season standings
         $this->info('2/3 Fetching season standings (1950-' . $currentYear . ')...');
-        $statsMap = $this->fetchAndAggregateStandings($currentYear);
+        $history = $this->fetchAndAggregateStandings($currentYear, $drivers);
+        if ($history === null) {
+            return self::FAILURE;
+        }
+        [$statsMap, $champions] = $history;
         $this->newLine();
 
         // 3. Upsert into database
         $this->info('3/3 Saving to database...');
+        if ($this->option('fresh')) {
+            HistoricalDriver::truncate();
+            $this->info('Table truncated.');
+        }
+        foreach ($champions as $year => $champion) {
+            SeasonChampion::updateOrCreate(['year' => $year], $champion);
+        }
+
         $bar = $this->output->createProgressBar(count($drivers));
         $bar->start();
 
@@ -54,20 +63,6 @@ class SyncHistoricalDrivers extends Command
         foreach ($drivers as $driver) {
             $driverId = $driver['driverId'];
             $stats = $statsMap[$driverId] ?? null;
-            $seasons = $stats ? array_keys($stats['seasonTeams']) : [];
-            sort($seasons);
-
-            // Build teams_history: unique teams in chronological order of first appearance
-            $teamsHistory = [];
-            if ($stats) {
-                foreach ($seasons as $season) {
-                    $team = $stats['seasonTeams'][$season] ?? null;
-                    if ($team && !in_array($team, $teamsHistory, true)) {
-                        $teamsHistory[] = $team;
-                    }
-                }
-            }
-
             $data = [
                 'given_name'       => $driver['givenName'] ?? '',
                 'family_name'      => $driver['familyName'] ?? '',
@@ -78,11 +73,11 @@ class SyncHistoricalDrivers extends Command
                 'total_wins'       => $stats['totalWins'] ?? 0,
                 'total_points'     => round($stats['totalPoints'] ?? 0, 2),
                 'championships'    => $stats['championships'] ?? 0,
-                'seasons_active'   => count($seasons),
-                'first_season'     => !empty($seasons) ? min($seasons) : 0,
-                'last_season'      => !empty($seasons) ? max($seasons) : 0,
-                'last_team'        => !empty($teamsHistory) ? end($teamsHistory) : null,
-                'teams_history'    => $teamsHistory,
+                'seasons_active'   => $stats['seasons'] ?? 0,
+                'first_season'     => $stats['firstSeason'] ?? 0,
+                'last_season'      => $stats['lastSeason'] ?? 0,
+                'last_team'        => $stats['lastTeam'] ?? null,
+                'teams_history'    => $stats['teams'] ?? [],
             ];
 
             HistoricalDriver::updateOrCreate(
@@ -103,87 +98,174 @@ class SyncHistoricalDrivers extends Command
 
     private function fetchAllDrivers(): ?array
     {
-        $limit = 100;
-        $offset = 0;
-        $total = 1;
         $drivers = [];
-
-        while ($offset < $total) {
-            $response = $this->apiGet(self::BASE_URL . "/drivers.json?limit={$limit}&offset={$offset}");
-            if ($response === null) {
+        $total = null;
+        do {
+            $offset = count($drivers);
+            $page = $this->apiGet(self::BASE_URL . "/drivers.json?limit=100&offset={$offset}")['MRData'] ?? [];
+            $total ??= (int) ($page['total'] ?? 0);
+            $rows = $page['DriverTable']['Drivers'] ?? null;
+            if ($total < 1 || ! $this->validPage($page, $rows, $offset, $total)) {
                 return null;
             }
-
-            $total = (int) ($response['MRData']['total'] ?? 0);
-            $fetched = $response['MRData']['DriverTable']['Drivers'] ?? [];
-            $drivers = array_merge($drivers, $fetched);
-            $offset += $limit;
-
-            $this->line("  Fetched {$offset}/{$total} drivers...");
-        }
+            foreach ($rows as $driver) {
+                $id = $driver['driverId'] ?? null;
+                if (! is_string($id) || $id === '' || isset($drivers[$id])
+                    || ! isset($driver['givenName'], $driver['familyName'])) {
+                    return null;
+                }
+                $drivers[$id] = $driver;
+            }
+            $this->line('  Fetched ' . count($drivers) . "/{$total} drivers...");
+        } while (count($drivers) < $total);
 
         return $drivers;
     }
 
-    private function fetchAndAggregateStandings(int $currentYear): array
+    private function validPage(array $page, mixed $rows, int $offset, int $total): bool
     {
-        $totalSeasons = $currentYear - self::FIRST_SEASON + 1;
-        $bar = $this->output->createProgressBar($totalSeasons);
-        $bar->start();
+        return is_array($rows) && array_is_list($rows)
+            && (string) ($page['total'] ?? '') === (string) $total
+            && (int) ($page['offset'] ?? $offset) === $offset
+            && count($rows) === min(100, $total - $offset);
+    }
 
-        $statsMap = [];
-
-        for ($year = self::FIRST_SEASON; $year <= $currentYear; $year++) {
-            $response = $this->apiGet(self::BASE_URL . "/{$year}/driverStandings.json?limit=100");
-
-            if ($response !== null) {
-                $lists = $response['MRData']['StandingsTable']['StandingsLists'] ?? [];
-                if (!empty($lists)) {
-                    $standingsList = $lists[0];
-                    $standings = $standingsList['DriverStandings'] ?? [];
-
-                    foreach ($standings as $entry) {
-                        $driverId = $entry['Driver']['driverId'];
-                        $wins = (int) ($entry['wins'] ?? 0);
-                        $points = (float) ($entry['points'] ?? 0);
-                        $position = (int) ($entry['position'] ?? 0);
-                        $team = $entry['Constructors'][0]['name'] ?? null;
-
-                        if (!isset($statsMap[$driverId])) {
-                            $statsMap[$driverId] = [
-                                'totalWins' => 0,
-                                'totalPoints' => 0.0,
-                                'championships' => 0,
-                                'seasonTeams' => [],
-                            ];
-                        }
-
-                        $statsMap[$driverId]['totalWins'] += $wins;
-                        $statsMap[$driverId]['totalPoints'] += $points;
-
-                        if ($position === 1) {
-                            $statsMap[$driverId]['championships']++;
-                        }
-
-                        if ($team) {
-                            $statsMap[$driverId]['seasonTeams'][$year] = $team;
-                        }
-                    }
-                }
+    private function fetchStandings(int $year): ?array
+    {
+        $entries = [];
+        $total = null;
+        $round = null;
+        do {
+            $offset = count($entries);
+            $url = self::BASE_URL . "/{$year}/driverStandings.json?limit=100" . ($offset ? "&offset={$offset}" : '');
+            $page = $this->apiGet($url)['MRData'] ?? [];
+            $total ??= (int) ($page['total'] ?? -1);
+            $lists = $page['StandingsTable']['StandingsLists'] ?? null;
+            $list = $lists[0] ?? [];
+            $rows = $lists === [] ? [] : ($list['DriverStandings'] ?? null);
+            $round ??= (int) ($list['round'] ?? 0);
+            if (! $this->validPage($page, $rows, $offset, $total)
+                || (int) ($list['season'] ?? $year) !== $year
+                || (int) ($list['round'] ?? 0) !== $round) {
+                return null;
             }
 
+            foreach ($rows as $entry) {
+                $id = $entry['Driver']['driverId'] ?? null;
+                if (! is_string($id) || $id === '' || isset($entries[$id])
+                    || ! is_numeric($entry['wins'] ?? null)
+                    || ! is_numeric($entry['points'] ?? null) || ! is_array($entry['Constructors'] ?? null)) {
+                    return null;
+                }
+                $entries[$id] = $entry;
+            }
+        } while (count($entries) < $total);
+
+        return [$round, $entries];
+    }
+
+    private function fetchAndAggregateStandings(int $currentYear, array &$drivers): ?array
+    {
+        $calendar = $this->apiGet(self::BASE_URL . "/{$currentYear}.json?limit=100")['MRData'] ?? [];
+        $races = $calendar['RaceTable']['Races'] ?? null;
+        if (! is_array($races) || ! $this->validPage($calendar, $races, 0, count($races))) {
+            $this->error('Incomplete race calendar.');
+            return null;
+        }
+        $rounds = [];
+        foreach ($races as $race) {
+            $round = (int) ($race['round'] ?? 0);
+            if ($round < 1 || isset($rounds[$round]) || (int) ($race['season'] ?? $currentYear) !== $currentYear) {
+                $this->error('Invalid calendar round.');
+                return null;
+            }
+            $rounds[$round] = $race;
+        }
+
+        $bar = $this->output->createProgressBar($currentYear - self::FIRST_SEASON + 1);
+        $bar->start();
+        $statsMap = [];
+        $champions = [];
+
+        for ($year = self::FIRST_SEASON; $year <= $currentYear; $year++) {
+            $standings = $this->fetchStandings($year);
+            if ($standings === null) {
+                $this->error("Incomplete standings for {$year}.");
+                return null;
+            }
+            [$round, $entries] = $standings;
+            if ($year === $currentYear) {
+                if (! $entries && (! $rounds || ($rounds[min(array_keys($rounds))]['date'] ?? '') >= now('Europe/Paris')->toDateString())) {
+                    $bar->advance();
+                    continue;
+                }
+                if (! isset($rounds[$round])) {
+                    $this->error("Unexpected standings round for {$year}.");
+                    return null;
+                }
+            }
+            $complete = $year < $currentYear || $round === max(array_keys($rounds));
+
+            foreach ($entries as $id => $entry) {
+                $drivers[$id] ??= $entry['Driver'];
+                $driver = $drivers[$id];
+                if (! isset($driver['givenName'], $driver['familyName'], $driver['nationality'])) {
+                    $this->error("Missing driver details for {$id}.");
+                    return null;
+                }
+                $stats = $statsMap[$id] ?? [
+                    'totalWins' => 0, 'totalPoints' => 0.0, 'championships' => 0,
+                    'seasons' => 0, 'firstSeason' => $year, 'teams' => [],
+                ];
+                $stats['totalWins'] += (int) $entry['wins'];
+                $stats['totalPoints'] += (float) $entry['points'];
+                $stats['seasons']++;
+                $stats['lastSeason'] = $year;
+                foreach ($entry['Constructors'] as $team) {
+                    if (empty($team['name'])) {
+                        $this->error("Missing constructor for {$id} in {$year}.");
+                        return null;
+                    }
+                    $stats['lastTeam'] = $team['name'];
+                    if (! in_array($team['name'], $stats['teams'], true)) {
+                        $stats['teams'][] = $team['name'];
+                    }
+                }
+                if ($complete && (int) ($entry['position'] ?? 0) === 1) {
+                    if (isset($champions[$year]) || empty($entry['Constructors'][0]['name'])) {
+                        $this->error("Invalid champion for {$year}.");
+                        return null;
+                    }
+                    $stats['championships']++;
+                    $champions[$year] = [
+                        'driver_id' => $id,
+                        'given_name' => $driver['givenName'],
+                        'family_name' => $driver['familyName'],
+                        'nationality' => $driver['nationality'],
+                        'constructor' => $entry['Constructors'][0]['name'],
+                        'wins' => (int) $entry['wins'],
+                        'points' => (float) $entry['points'],
+                    ];
+                }
+                $statsMap[$id] = $stats;
+            }
+
+            if (! $entries || ($complete && ! isset($champions[$year]))) {
+                $this->error("Missing standings or champion for {$year}.");
+                return null;
+            }
             $bar->advance();
         }
 
         $bar->finish();
         $this->newLine();
 
-        return $statsMap;
+        return [$statsMap, $champions];
     }
 
     private function apiGet(string $url): ?array
     {
-        usleep($this->delayMs);
+        Sleep::usleep($this->delayMs);
 
         for ($attempt = 1; $attempt <= self::MAX_RETRIES; $attempt++) {
             try {
@@ -191,7 +273,8 @@ class SyncHistoricalDrivers extends Command
                 $response = Http::timeout(30)->get($url);
 
                 if ($response->successful()) {
-                    return $response->json();
+                    $payload = $response->json();
+                    return is_array($payload) ? $payload : null;
                 }
 
                 if ($response->status() === 429) {

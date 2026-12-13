@@ -1,6 +1,12 @@
 #!/bin/sh
 set -e
 
+if [ "${1:-}" = weekly ]; then
+    # Leave the sleeping database alone outside the Tuesday run and retry window.
+    php -r '$now = new DateTimeImmutable("now", new DateTimeZone("Europe/Paris")); exit($now->format("N") == 2 && in_array($now->format("G"), [7, 8, 9]) ? 0 : 1);' || exit 0
+    set -- artisan app:sync-weekly --no-interaction
+fi
+
 # Wait for the database to accept connections.
 #
 # Parameters
@@ -25,6 +31,10 @@ while ! php -r "new PDO('mysql:host=${DB_HOST};port=${DB_PORT}', '${DB_USERNAME}
     sleep 1
 done
 echo "MySQL is ready."
+
+if [ "${1:-}" = artisan ]; then
+    exec php "$@"
+fi
 
 # Resolve the application key.
 #
@@ -100,6 +110,13 @@ php artisan migrate --force
 
 # Cache config
 php artisan config:cache
+
+if [ "${WEEKLY_DATA_SYNC:-false}" = true ]; then
+    sync='cd /var/www/html && /usr/bin/flock -n /tmp/f1dle-data.lock /usr/local/bin/php artisan app:sync-weekly --no-interaction'
+    echo "0 * * * * $sync" > /etc/crontabs/www-data
+    crond -b -L /dev/stdout
+    su -s /bin/sh www-data -c "$sync" &
+fi
 
 # Start PHP-FPM and Nginx
 php-fpm -D

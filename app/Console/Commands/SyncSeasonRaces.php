@@ -5,6 +5,7 @@ namespace App\Console\Commands;
 use App\Models\SeasonRace;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Sleep;
 
 class SyncSeasonRaces extends Command
 {
@@ -17,24 +18,17 @@ class SyncSeasonRaces extends Command
     private const BASE_URL = 'https://api.jolpi.ca/ergast/f1';
     private const MAX_RETRIES = 5;
     private const FIRST_SEASON = 1950;
-    private const LAST_SEASON = 2024;
 
     private int $requestCount = 0;
     private int $delayMs = 2_000_000;
 
     public function handle(): int
     {
-        if ($this->option('fresh')) {
-            SeasonRace::truncate();
-            $this->info('Table truncated.');
-        }
-
-        $specificYear = $this->option('year') ? (int) $this->option('year') : null;
-
-        if ($specificYear !== null) {
-            $years = [$specificYear];
+        $now = now('Europe/Paris');
+        if ($this->option('year')) {
+            $years = [(int) $this->option('year')];
         } else {
-            $years = range(self::FIRST_SEASON, self::LAST_SEASON);
+            $years = range(self::FIRST_SEASON, $now->year);
         }
 
         $this->info('Syncing F1 race results from Jolpica API...');
@@ -48,6 +42,14 @@ class SyncSeasonRaces extends Command
 
         foreach ($years as $year) {
             $races = $this->fetchSeasonRaces($year);
+            if ($races === null) {
+                return self::FAILURE;
+            }
+
+            if ($this->option('fresh') && $year === $years[0]) {
+                SeasonRace::truncate();
+                $this->info('Table truncated.');
+            }
 
             foreach ($races as $round => $race) {
                 SeasonRace::updateOrCreate(
@@ -75,7 +77,7 @@ class SyncSeasonRaces extends Command
         return self::SUCCESS;
     }
 
-    private function fetchSeasonRaces(int $year): array
+    private function fetchSeasonRaces(int $year): ?array
     {
         $limit = 100;
         $offset = 0;
@@ -85,14 +87,17 @@ class SyncSeasonRaces extends Command
         while ($offset < $total) {
             $response = $this->apiGet(self::BASE_URL . "/{$year}/results.json?limit={$limit}&offset={$offset}");
 
-            if ($response === null) {
+            $pageTotal = $response['MRData']['total'] ?? null;
+            $races = $response['MRData']['RaceTable']['Races'] ?? null;
+            if (! is_numeric($pageTotal) || ! is_array($races)
+                || ($offset && $total !== (int) $pageTotal)
+                || array_sum(array_map('count', array_column($races, 'Results'))) !== min($limit, (int) $pageTotal - $offset)) {
                 $this->newLine();
-                $this->warn("  Failed to fetch {$year} at offset {$offset}, skipping.");
-                break;
+                $this->error("Failed to fetch {$year} at offset {$offset}.");
+                return null;
             }
 
-            $total = (int) ($response['MRData']['total'] ?? 0);
-            $races = $response['MRData']['RaceTable']['Races'] ?? [];
+            $total = (int) $pageTotal;
 
             foreach ($races as $race) {
                 $round = $race['round'];
@@ -114,7 +119,7 @@ class SyncSeasonRaces extends Command
 
     private function apiGet(string $url): ?array
     {
-        usleep($this->delayMs);
+        Sleep::usleep($this->delayMs);
 
         for ($attempt = 1; $attempt <= self::MAX_RETRIES; $attempt++) {
             try {

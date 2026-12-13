@@ -69,8 +69,11 @@ class SeedAll extends Command
         // ── Step 5 : Race results (optional) ──────────────────────────────────
         $this->newLine();
         if ($this->option('with-races')) {
-            $this->components->info('Step 5/5 — Race results cache (1950–2024, ~1h due to API rate limits)');
-            $this->call('season-races:sync', $syncArgs);
+            $this->components->info('Step 5/5 — Race results cache (1950–' . now('Europe/Paris')->year . ', ~1h due to API rate limits)');
+            if ($this->call('season-races:sync', $syncArgs) !== self::SUCCESS) {
+                $this->components->error('Step 5 failed. Aborting.');
+                return self::FAILURE;
+            }
         } else {
             $this->components->warn('Step 5/5 — Race results skipped. Run with --with-races to include them.');
         }

@@ -6,7 +6,6 @@ use Illuminate\Database\Eloquent\Model;
 
 class HistoricalDriver extends Model
 {
-    protected $connection = 'f1dle';
     protected $table = 'historical_drivers';
 
     protected $fillable = [

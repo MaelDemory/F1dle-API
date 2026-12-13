@@ -3,13 +3,17 @@
 namespace App\Console\Commands;
 
 use App\Models\Driver;
+use App\Models\HistoricalDriver;
 use App\Models\Team;
+use App\Models\SeasonRace;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Sleep;
 
 class SeedDriversFromApi extends Command
 {
     protected $signature = 'drivers:seed-from-api {season?}
+                            {--from-history : Reconcile the active roster using synced historical career totals and full race stats}
                             {--no-stats : Skip per-driver stat API calls (uses wins from standings, omits poles/entries/fastestLaps)}
                             {--no-career-data : Skip fetching first seasons and career points/championships (leaves them at 0)}';
     protected $description = 'Seed drivers and teams from the Jolpica F1 API with up-to-date career stats';
@@ -39,6 +43,13 @@ class SeedDriversFromApi extends Command
     public function handle(): int
     {
         $season = $this->argument('season') ?? (string) date('Y');
+        $fromHistory = (bool) $this->option('from-history');
+        $noStats = (bool) $this->option('no-stats');
+        $noCareerData = (bool) $this->option('no-career-data');
+        if ($fromHistory && ($noStats || $noCareerData)) {
+            $this->error('--from-history requires full data and cannot be combined with --no-stats or --no-career-data.');
+            return self::FAILURE;
+        }
         $this->info("Fetching {$season} season data...");
         $this->info('Rate limit: ~500 req/h. Delay adapts automatically on 429.');
         $this->newLine();
@@ -46,7 +57,7 @@ class SeedDriversFromApi extends Command
         // 1. Fetch and seed teams
         $this->info('1/4 Fetching constructor standings...');
         $teamMap = $this->seedTeams($season);
-        if ($teamMap === null) {
+        if (!$teamMap) {
             $this->error("Failed to fetch constructor standings for season {$season}.");
             return self::FAILURE;
         }
@@ -56,20 +67,55 @@ class SeedDriversFromApi extends Command
         // 2. Fetch driver standings
         $this->info('2/4 Fetching driver standings...');
         $standings = $this->fetchDriverStandings($season);
-        if ($standings === null) {
+        if (!$standings) {
             $this->error("Failed to fetch driver standings for season {$season}.");
             return self::FAILURE;
         }
 
         $drivers = $this->extractDrivers($standings);
+        if (!$drivers) {
+            $this->error("No numbered drivers found for season {$season}.");
+            return self::FAILURE;
+        }
         $this->info(count($drivers) . ' drivers found.');
         $this->newLine();
 
-        $noStats      = (bool) $this->option('no-stats');
-        $noCareerData = (bool) $this->option('no-career-data');
-
         // 3. Fetch first season for each driver + batch career data
-        if ($noCareerData) {
+        if ($fromHistory) {
+            $this->info('3/4 Loading synced historical career totals...');
+            $ids = array_column($drivers, 'driverId');
+            $numbers = array_column($drivers, 'number');
+            if (count($drivers) !== count($standings) || count(array_unique($ids)) !== count($standings)
+                || count(array_unique($numbers)) !== count($standings) || min($numbers) < 1
+                || count($drivers) < 2 * count($teamMap)) {
+                $this->error('Incomplete roster or duplicate driver identity. Refusing to reconcile.');
+                return self::FAILURE;
+            }
+
+            $history = HistoricalDriver::where('last_season', $season)->get()->keyBy('driver_id');
+            if ($history->count() !== count($drivers)) {
+                $this->error("Season {$season} standings and synced roster disagree.");
+                return self::FAILURE;
+            }
+
+            $careerData = [];
+            $raceStats = $this->raceStats($ids, $history->min('first_season'), (int) $season);
+            foreach ($drivers as $index => $driverInfo) {
+                $id = $driverInfo['driverId'];
+                $record = $history->get($id);
+                if (!isset($teamMap[$driverInfo['team']]) || !$record || !$record->first_season
+                    || !isset($record->total_points, $record->championships, $record->total_wins)) {
+                    $this->error("Missing team or historical stats for {$id}.");
+                    return self::FAILURE;
+                }
+                $drivers[$index]['firstSeason'] = $record->first_season;
+                $careerData[$id] = [
+                    'points' => $record->total_points,
+                    'championships' => $record->championships,
+                    'wins' => $record->total_wins,
+                ];
+            }
+        } elseif ($noCareerData) {
             $this->info('3/4 Career data skipped (--no-career-data). Will be backfilled from historical_drivers.');
             foreach ($drivers as &$driverInfo) {
                 $driverInfo['firstSeason'] = (int) $season;
@@ -104,6 +150,7 @@ class SeedDriversFromApi extends Command
         $bar->start();
 
         $seeded = 0;
+        $activeIds = [];
         foreach ($drivers as $driverInfo) {
             $driverId = $driverInfo['driverId'];
             $careerPoints = $careerData[$driverId]['points'] ?? 0;
@@ -127,23 +174,31 @@ class SeedDriversFromApi extends Command
                 // Use wins already available in standings data — skip 6 extra API calls per driver
                 $data['win'] = $driverInfo['winsFromStandings'] ?? 0;
             } else {
-                $stats = $this->fetchDriverStats($driverId);
+                $stats = $raceStats[$driverId] ?? $this->fetchDriverStats($driverId);
+                if ($fromHistory && $stats && $stats['wins'] !== (int) $careerData[$driverId]['wins']) {
+                    $this->error("Race and championship totals disagree for {$driverId}.");
+                    return self::FAILURE;
+                }
                 if ($stats !== null) {
                     $data['win']          = $stats['wins'];
                     $data['pole']         = $stats['poles'];
                     $data['podium']       = $stats['podiums'];
                     $data['entries']      = $stats['entries'];
                     $data['fastest_laps'] = $stats['fastestLaps'];
+                } elseif ($fromHistory) {
+                    $this->newLine();
+                    $this->error("Incomplete race stats for {$driverId}.");
+                    return self::FAILURE;
                 } else {
                     $this->newLine();
                     $this->warn("  {$driverId}: stats partielles (429), career data OK.");
                 }
             }
 
-            Driver::updateOrCreate(
+            $activeIds[] = Driver::updateOrCreate(
                 ['driver_number' => $driverInfo['number']],
                 $data
-            );
+            )->getKey();
 
             $seeded++;
             $bar->advance();
@@ -151,6 +206,10 @@ class SeedDriversFromApi extends Command
 
         $bar->finish();
         $this->newLine(2);
+
+        if ($fromHistory) {
+            Driver::whereNotIn('id_driver', $activeIds)->delete();
+        }
 
         $this->info("Done! {$seeded} drivers seeded ({$this->requestCount} API calls).");
         return self::SUCCESS;
@@ -167,7 +226,8 @@ class SeedDriversFromApi extends Command
         }
 
         $constructorStandings = $lists[0]['ConstructorStandings'] ?? [];
-        if (empty($constructorStandings)) {
+        if (empty($constructorStandings) || ($this->option('from-history')
+            && count($constructorStandings) !== (int) ($response['MRData']['total'] ?? 0))) {
             return null;
         }
 
@@ -198,18 +258,18 @@ class SeedDriversFromApi extends Command
                 }
             }
 
-            $team = Team::updateOrCreate(
-                ['name' => $f1dleName],
-                [
-                    'logo_base64'  => $logoBase64,
-                    'logo_mime_type' => $logoMimeType,
-                ]
-            );
+            $team = Team::updateOrCreate(['name' => $f1dleName], $logoBase64 ? [
+                'logo_base64' => $logoBase64,
+                'logo_mime_type' => $logoMimeType,
+            ] : []);
 
             $teamMap[$f1dleName] = $team->id;
             $this->line("  {$jolpicaName} → {$f1dleName}" . ($logoBase64 ? ' (logo)' : ' (no logo)'));
         }
 
+        if ($this->option('from-history') && count($teamMap) !== count($constructorStandings)) {
+            return null;
+        }
         return $teamMap;
     }
 
@@ -218,7 +278,11 @@ class SeedDriversFromApi extends Command
         $url = self::BASE_URL . "/{$season}/driverstandings.json?limit=100";
         $response = $this->apiGet($url);
 
-        return $response['MRData']['StandingsTable']['StandingsLists'][0]['DriverStandings'] ?? null;
+        $standings = $response['MRData']['StandingsTable']['StandingsLists'][0]['DriverStandings'] ?? [];
+        if ($this->option('from-history') && count($standings) !== (int) ($response['MRData']['total'] ?? 0)) {
+            return null;
+        }
+        return $standings;
     }
 
     private function extractDrivers(array $standings): array
@@ -227,13 +291,14 @@ class SeedDriversFromApi extends Command
 
         foreach ($standings as $entry) {
             $driver = $entry['Driver'];
-            $constructor = $entry['Constructors'][0] ?? null;
+            $constructors = $entry['Constructors'] ?? [];
+            $constructor = end($constructors);
             $jolpicaName = $constructor['name'] ?? 'Unknown';
             $mapping = self::TEAM_MAPPING[$jolpicaName] ?? null;
             $team = $mapping['name'] ?? $jolpicaName;
 
             $number = $driver['permanentNumber'] ?? null;
-            if ($number === null) {
+            if ($number === null || ($this->option('from-history') && !ctype_digit((string) $number))) {
                 continue;
             }
 
@@ -252,6 +317,32 @@ class SeedDriversFromApi extends Command
         return $drivers;
     }
 
+    private function raceStats(array $ids, int $firstYear, int $season): array
+    {
+        $races = SeasonRace::whereBetween('year', [$firstYear, $season]);
+        if ((clone $races)->distinct()->count('year') !== $season - $firstYear + 1) {
+            return [];
+        }
+
+        $stats = array_fill_keys($ids, ['entries' => 0, 'wins' => 0, 'podiums' => 0, 'poles' => 0, 'fastestLaps' => 0]);
+        foreach ($races->select('id', 'results')->lazyById(50) as $race) {
+            foreach ($race->results as $result) {
+                $id = $result['Driver']['driverId'];
+                if (!isset($stats[$id])) {
+                    continue;
+                }
+                $position = (int) $result['position'];
+                $stats[$id]['entries']++;
+                $stats[$id]['wins'] += $position === 1;
+                $stats[$id]['podiums'] += $position >= 1 && $position <= 3;
+                $stats[$id]['poles'] += (int) $result['grid'] === 1;
+                $stats[$id]['fastestLaps'] += (int) ($result['FastestLap']['rank'] ?? 0) === 1;
+            }
+        }
+
+        return $stats;
+    }
+
     private function fetchDriverStats(string $driverId): ?array
     {
         $wins = $this->fetchTotal("/drivers/{$driverId}/results/1.json");
@@ -262,6 +353,9 @@ class SeedDriversFromApi extends Command
         $poles = $this->fetchTotal("/grid/1/drivers/{$driverId}/results.json");
         $entries = $this->fetchTotal("/drivers/{$driverId}/results.json");
         $fastestLaps = $this->fetchTotal("/fastest/1/drivers/{$driverId}/results.json");
+        if ($this->option('from-history') && in_array(null, [$p2, $p3, $poles, $entries, $fastestLaps], true)) {
+            return null;
+        }
 
         return [
             'wins'        => $wins,
@@ -279,7 +373,7 @@ class SeedDriversFromApi extends Command
         if ($response === null) return null;
 
         $total = $response['MRData']['total'] ?? null;
-        return $total !== null ? (int) $total : null;
+        return ctype_digit((string) $total) ? (int) $total : null;
     }
 
     private function fetchFirstSeason(string $driverId): ?int
@@ -386,7 +480,7 @@ class SeedDriversFromApi extends Command
      */
     private function apiGet(string $url): ?array
     {
-        usleep($this->delayMs);
+        Sleep::usleep($this->delayMs);
 
         for ($attempt = 1; $attempt <= self::MAX_RETRIES; $attempt++) {
             try {

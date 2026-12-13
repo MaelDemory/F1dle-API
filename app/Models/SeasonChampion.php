@@ -6,7 +6,6 @@ use Illuminate\Database\Eloquent\Model;
 
 class SeasonChampion extends Model
 {
-    protected $connection = 'f1dle';
     protected $table = 'season_champions';
 
     protected $fillable = [

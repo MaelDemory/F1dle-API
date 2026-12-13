@@ -10,7 +10,6 @@ class Driver extends Model
 {
     use HasFactory;
 
-    protected $connection = 'f1dle';
     protected $table = 'drivers';
     protected $primaryKey = "id_driver";
     protected $appends = ['team_logo_base64', 'team_logo_mime_type'];

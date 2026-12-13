@@ -73,3 +73,34 @@ repositories, and is written in French:
 That repository also carries the `docker-compose.yml` that brings up the whole
 stack, and it expects this repository checked out as a sibling directory named
 `F1dle-API`.
+
+## Weekly data refresh
+
+After the initial seed, `php artisan app:sync-weekly` refreshes the current
+season's results, historical driver careers, completed driver championships,
+teams and current driver statistics. Before the first race, the previous
+grid stays available. A database lock prevents concurrent runs. A failed
+step rolls back the changes and leaves the week eligible for retry.
+
+Local Docker Compose sets `WEEKLY_DATA_SYNC=true` and `CACHE_STORE=database`.
+At startup and hourly, the job checks whether the most recent Tuesday at
+07:00 Europe/Paris has been processed. The marker survives restarts.
+To repair a past season independently, run
+`docker compose exec api php artisan season-races:sync --year=2025`.
+
+### Fly.io
+
+The independent `f1dle-weekly` Machine in `f1dle-api-md` uses the API image
+with command `weekly`, no services, hourly schedule, restart policy `no`,
+the API's database environment and `CACHE_STORE=database`. It exits before
+connecting to MySQL outside Tuesday 07:00–09:59 Paris time. The 08:00 and
+09:00 hours allow retries. The first successful run records the week.
+
+After deploying changes to sync code, update the standalone Machine with the
+same image as the API. Check the image tag and Machine ID with `fly status`.
+
+```bash
+fly status -a f1dle-api-md
+fly machine update 832e3ef7d3e418 -a f1dle-api-md --image "registry.fly.io/f1dle-api-md:deployment-${TAG:?set TAG first}" --yes
+fly logs -a f1dle-api-md --machine 832e3ef7d3e418 --no-tail
+```
