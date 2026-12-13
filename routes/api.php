@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\API\DriverController;
+use App\Http\Controllers\API\HigherLowerController;
 use App\Http\Controllers\API\SeasonChampionController;
 use App\Http\Controllers\API\SeasonRaceController;
 use Illuminate\Http\Request;
@@ -26,3 +27,5 @@ Route::get('random-historical-driver', [DriverController::class, 'randomHistoric
 Route::get('season-champions', [SeasonChampionController::class, 'index']);
 
 Route::get('season-races/{year}', [SeasonRaceController::class, 'show']);
+
+Route::get('higher-lower', HigherLowerController::class);
