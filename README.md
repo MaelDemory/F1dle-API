@@ -30,6 +30,20 @@ Laravel 11 · PHP 8.2 · Eloquent · MySQL 8 · php-fpm + nginx
 Jolpica API at request time: an empty table returns an empty response. Seeding
 is an explicit act.
 
+## Example request
+
+The frontend proxies API requests. This command selects three fields from the first driver in the response.
+
+```sh
+curl -fsS https://f1dle-md.fly.dev/api/drivers | jq '.[0] | {id_driver, name, team}'
+```
+
+Example output (the grid changes each season)
+
+```json
+{"id_driver": 1, "name": "Antonelli", "team": "Mercedes"}
+```
+
 ## Getting started
 
 ```bash
